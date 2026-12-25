@@ -264,11 +264,46 @@
           <input id="habit-weekly-target" type="number" min="1" max="7" value="3" />
         </div>
 
+        <div id="daily-target-wrap" class="field">
+          <label for="habit-daily-target">Times per day</label>
+          <input id="habit-daily-target" type="number" min="1" max="20" value="1" />
+          <span class="field-hint">Track multiple reps per day (e.g., drink water 4×/day).</span>
+        </div>
+
         <div class="field">
-          <label for="habit-times">Reminder time(s)</label>
+          <label>Reminders</label>
+          <div class="segmented" id="reminder-segmented" role="group" aria-label="Reminder style">
+            <button type="button" data-reminder="fixed" class="seg-btn active">Set time(s)</button>
+            <button type="button" data-reminder="random" class="seg-btn">Random window</button>
+            <button type="button" data-reminder="none" class="seg-btn">None</button>
+          </div>
+        </div>
+
+        <div id="reminder-fixed-wrap" class="field">
+          <label>Reminder time(s)</label>
           <div id="times-list" class="times-list"></div>
           <button type="button" id="btn-add-time" class="btn btn-secondary btn-sm">+ Add another time</button>
         </div>
+
+        <div id="reminder-random-wrap" class="field" hidden>
+          <div class="field-row">
+            <div class="field">
+              <label for="habit-window-start">From</label>
+              <input id="habit-window-start" type="time" value="09:00" />
+            </div>
+            <div class="field">
+              <label for="habit-window-end">To</label>
+              <input id="habit-window-end" type="time" value="21:00" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="habit-random-count">Random reminders per day</label>
+            <input id="habit-random-count" type="number" min="1" max="12" value="1" />
+            <span class="field-hint">Fresh random times are picked once each day inside this window.</span>
+          </div>
+        </div>
+
+        <p id="reminder-none-hint" class="field-hint" hidden>No alarms will ring for this habit—just check it off on Today whenever you get to it.</p>
 
         <div class="form-footer">
           <button type="button" id="btn-delete-habit" class="btn btn-danger-ghost" hidden>Delete</button>

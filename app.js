@@ -25,8 +25,13 @@
           anchor: 'After morning coffee, in the living room',
           freq: 'daily',
           days: [1, 2, 3, 4, 5, 6, 0],
+          dailyTarget: 1,
           weeklyTarget: 7,
+          reminderMode: 'fixed',
           times: ['09:00'],
+          windowStart: '09:00',
+          windowEnd: '21:00',
+          randomCount: 1,
           duration: 20,
           endDate: '',
           enabled: true,
@@ -39,15 +44,20 @@
           anchor: 'After brushing teeth, on the couch',
           freq: 'weekly',
           days: [1, 3, 5],
+          dailyTarget: 1,
           weeklyTarget: 4,
+          reminderMode: 'fixed',
           times: ['21:00'],
+          windowStart: '18:00',
+          windowEnd: '22:00',
+          randomCount: 1,
           duration: 15,
           endDate: '',
           enabled: true,
           createdAt: todayKey()
         }
       ],
-      logs: {}, // { 'YYYY-MM-DD': { [habitId]: { status: 'done'|'mini'|'skipped', reason?: string, at: string } } }
+      logs: {}, // { 'YYYY-MM-DD': { [habitId]: { status: 'done'|'mini'|'skipped', count?: number, reason?: string, at: string } } }
       settings: {
         tone: 'marimba',
         vibrate: true,
@@ -56,7 +66,8 @@
         lowEnergyMode: false,
         theme: 'auto'
       },
-      firedAlarms: {} // { 'YYYY-MM-DD|habitId|HH:MM': true }
+      firedAlarms: {}, // { 'YYYY-MM-DD|habitId|HH:MM': true }
+      dailyRandomTimes: {} // { 'YYYY-MM-DD': { [habitId]: ['10:42', '15:18'] } }
     };
   }
 
@@ -123,7 +134,8 @@
         ...parsed,
         settings: { ...defaultState().settings, ...(parsed.settings || {}) },
         logs: parsed.logs || {},
-        firedAlarms: parsed.firedAlarms || {}
+        firedAlarms: parsed.firedAlarms || {},
+        dailyRandomTimes: parsed.dailyRandomTimes || {}
       };
     } catch {
       return defaultState();
@@ -131,13 +143,16 @@
   }
 
   function saveState() {
-    // Prune old firedAlarms keys beyond today
+    // Prune old firedAlarms and dailyRandomTimes keys beyond today
     const tk = todayKey();
     const cleaned = {};
     for (const key of Object.keys(state.firedAlarms || {})) {
       if (key.startsWith(tk + '|')) cleaned[key] = true;
     }
     state.firedAlarms = cleaned;
+
+    const todayRand = state.dailyRandomTimes?.[tk];
+    state.dailyRandomTimes = todayRand ? { [tk]: todayRand } : {};
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   }
 
@@ -176,10 +191,70 @@
     return days;
   }
 
+  function getDailyTarget(habit) {
+    return Math.max(1, Number(habit?.dailyTarget) || 1);
+  }
+
+  function getLogCount(entry) {
+    if (!entry || entry.status === 'skipped') return 0;
+    if (typeof entry.count === 'number' && entry.count >= 0) return entry.count;
+    return (entry.status === 'done' || entry.status === 'mini') ? 1 : 0;
+  }
+
+  function isEntryComplete(habit, entry) {
+    if (!entry || (entry.status !== 'done' && entry.status !== 'mini')) return false;
+    return getLogCount(entry) >= getDailyTarget(habit);
+  }
+
+  function parseMinutes(hhmm, fallback = 540) {
+    if (!hhmm || !hhmm.includes(':')) return fallback;
+    const [h, m] = hhmm.split(':').map(Number);
+    if (Number.isNaN(h) || Number.isNaN(m)) return fallback;
+    return h * 60 + m;
+  }
+
+  function minutesToHHMM(totalMin) {
+    const clamped = Math.max(0, Math.min(1439, Math.round(totalMin)));
+    return `${pad(Math.floor(clamped / 60))}:${pad(clamped % 60)}`;
+  }
+
+  function getTodayAlarmTimes(habit) {
+    const mode = habit.reminderMode || 'fixed';
+    if (mode === 'none') return [];
+    if (mode === 'fixed') return Array.isArray(habit.times) ? habit.times : [];
+
+    // Random within a time window (generated once per day and cached)
+    const tk = todayKey();
+    if (!state.dailyRandomTimes) state.dailyRandomTimes = {};
+    if (!state.dailyRandomTimes[tk]) state.dailyRandomTimes[tk] = {};
+    const existing = state.dailyRandomTimes[tk][habit.id];
+    if (Array.isArray(existing) && existing.length > 0) return existing;
+
+    const startMin = parseMinutes(habit.windowStart || '09:00', 540);
+    let endMin = parseMinutes(habit.windowEnd || '21:00', 1260);
+    if (endMin <= startMin) endMin = Math.min(1439, startMin + 60);
+    const count = Math.max(1, Math.min(12, Number(habit.randomCount) || 1));
+    const span = endMin - startMin;
+
+    // Divide the window into equal slices and pick a random minute inside each slice so reminders stay spread out
+    const times = [];
+    for (let i = 0; i < count; i++) {
+      const sliceStart = startMin + (span * i) / count;
+      const sliceEnd = startMin + (span * (i + 1)) / count;
+      const pick = sliceStart + Math.random() * Math.max(0, sliceEnd - sliceStart);
+      times.push(minutesToHHMM(pick));
+    }
+    const uniqueSorted = Array.from(new Set(times)).sort();
+    state.dailyRandomTimes[tk][habit.id] = uniqueSorted;
+    saveState();
+    return uniqueSorted;
+  }
+
   function getHabitWeeklyWins(habitId) {
+    const habit = state.habits.find(h => h.id === habitId);
     return getLast7Days().reduce((acc, d) => {
       const entry = getLog(todayKey(d), habitId);
-      return acc + (entry && (entry.status === 'done' || entry.status === 'mini') ? 1 : 0);
+      return acc + (habit ? (isEntryComplete(habit, entry) ? 1 : 0) : (entry && (entry.status === 'done' || entry.status === 'mini') ? 1 : 0));
     }, 0);
   }
 
@@ -199,7 +274,7 @@
           if (isHabitScheduledOn(habit, d)) {
             expected += 1;
             const entry = getLog(todayKey(d), habit.id);
-            if (entry && (entry.status === 'done' || entry.status === 'mini')) {
+            if (isEntryComplete(habit, entry)) {
               completed += 1;
             }
           }
@@ -210,15 +285,30 @@
   }
 
   function formatScheduleSummary(habit) {
-    const timesText = (habit.times || []).map(formatDisplayTime).join(', ');
+    const dailyTarget = getDailyTarget(habit);
     let freqText = 'Daily';
     if (habit.freq === 'days') {
       freqText = (habit.days || []).map(d => DAY_SHORT[d]).join(' · ') || 'No days';
     } else if (habit.freq === 'weekly') {
       freqText = `${habit.weeklyTarget || 3}×/week`;
     }
+    if (dailyTarget > 1) {
+      freqText += ` (${dailyTarget}×/day)`;
+    }
+
+    const mode = habit.reminderMode || 'fixed';
+    let reminderText = '';
+    if (mode === 'none') {
+      reminderText = 'No reminder';
+    } else if (mode === 'random') {
+      const cnt = Math.max(1, Number(habit.randomCount) || 1);
+      reminderText = `Random ${formatDisplayTime(habit.windowStart || '09:00')}–${formatDisplayTime(habit.windowEnd || '21:00')} (${cnt}×)`;
+    } else {
+      reminderText = (habit.times || []).map(formatDisplayTime).join(', ');
+    }
+
     const parts = [freqText];
-    if (timesText) parts.push(timesText);
+    if (reminderText) parts.push(reminderText);
     if (habit.duration) parts.push(`${habit.duration} min`);
     return parts.join(' • ');
   }
@@ -458,9 +548,9 @@
     for (const habit of state.habits) {
       if (!isHabitScheduledOn(habit, now)) continue;
       const entry = getLog(tk, habit.id);
-      if (entry && (entry.status === 'done' || entry.status === 'mini')) continue;
+      if (isEntryComplete(habit, entry)) continue;
 
-      for (const t of habit.times || []) {
+      for (const t of getTodayAlarmTimes(habit)) {
         if (t === hm) {
           const alarmKey = `${tk}|${habit.id}|${t}`;
           if (!state.firedAlarms[alarmKey]) {
@@ -481,7 +571,7 @@
         pendingFollowUps.delete(habitId);
         const habit = state.habits.find(h => h.id === habitId);
         const entry = getLog(tk, habitId);
-        if (habit && !(entry && (entry.status === 'done' || entry.status === 'mini'))) {
+        if (habit && !isEntryComplete(habit, entry)) {
           if (document.getElementById('alarm-overlay').hidden) {
             triggerAlarm(habit, true);
           }
@@ -501,8 +591,8 @@
     for (const habit of state.habits) {
       if (!isHabitScheduledOn(habit, now)) continue;
       const entry = getLog(tk, habit.id);
-      if (entry && (entry.status === 'done' || entry.status === 'mini')) continue;
-      for (const t of habit.times || []) {
+      if (isEntryComplete(habit, entry)) continue;
+      for (const t of getTodayAlarmTimes(habit)) {
         const [h, m] = t.split(':').map(Number);
         const total = h * 60 + m;
         if (total > currentMin && (!best || total < best.total)) {
@@ -580,22 +670,35 @@
   // ---------- Habit Completion ----------
   function completeHabit(habitId, status = 'done', reason = '') {
     const tk = todayKey();
+    const habit = state.habits.find(h => h.id === habitId);
+    const target = getDailyTarget(habit);
+    const existing = getLog(tk, habitId);
+    const currentCount = getLogCount(existing);
     pendingFollowUps.delete(habitId);
+
     if (status === 'undo') {
-      setLog(tk, habitId, null);
-      showToast('Marked back as pending.');
+      if (existing && existing.status !== 'skipped' && currentCount > 1) {
+        setLog(tk, habitId, { status: existing.status, count: currentCount - 1 });
+        showToast(`Stepped back to ${currentCount - 1}/${target}.`);
+      } else {
+        setLog(tk, habitId, null);
+        showToast('Marked back as pending.');
+      }
+    } else if (status === 'skipped') {
+      setLog(tk, habitId, reason ? { status, reason, count: 0 } : { status, count: 0 });
+      showToast(`Skipped (${reason || 'no pressure'}).`);
     } else {
-      setLog(tk, habitId, reason ? { status, reason } : { status });
-      if (status === 'done') {
-        lastCompletedHabitId = habitId;
-        playRewardChime();
-        showToast('Nice! Full win logged.');
-      } else if (status === 'mini') {
-        lastCompletedHabitId = habitId;
-        playRewardChime();
+      const nextCount = Math.min(target, currentCount + 1);
+      const nextStatus = status === 'mini' && existing?.status === 'done' ? 'done' : status;
+      setLog(tk, habitId, { status: nextStatus, count: nextCount });
+      lastCompletedHabitId = habitId;
+      playRewardChime();
+      if (target > 1 && nextCount < target) {
+        showToast(`Logged ${nextCount}/${target} for today!`);
+      } else if (nextStatus === 'mini') {
         showToast('Mini version counts! Momentum kept alive.');
-      } else if (status === 'skipped') {
-        showToast(`Skipped (${reason || 'no pressure'}).`);
+      } else {
+        showToast(target > 1 ? `All ${target}/${target} done today!` : 'Nice! Full win logged.');
       }
     }
     renderAll();
@@ -603,7 +706,11 @@
 
   // ---------- ICS Calendar Export ----------
   function exportHabitToICS(habit) {
-    const firstTime = (habit.times && habit.times[0]) || '09:00';
+    const mode = habit.reminderMode || 'fixed';
+    const todayTimes = getTodayAlarmTimes(habit);
+    const firstTime = mode === 'fixed'
+      ? ((habit.times && habit.times[0]) || '09:00')
+      : (todayTimes[0] || habit.windowStart || '09:00');
     const [hh, mm] = firstTime.split(':').map(Number);
     const start = new Date();
     start.setHours(hh, mm, 0, 0);
@@ -633,6 +740,14 @@
     descParts.push(`Open Steady timer: ${focusUrl}`);
     const description = descParts.join('\\n');
 
+    const alarmBlock = mode === 'none' ? [] : [
+      'BEGIN:VALARM',
+      'TRIGGER:PT0M',
+      'ACTION:DISPLAY',
+      `DESCRIPTION:Time for ${habit.title.replace(/[,;]/g, ' ')}`,
+      'END:VALARM'
+    ];
+
     const ics = [
       'BEGIN:VCALENDAR',
       'VERSION:2.0',
@@ -647,11 +762,7 @@
       `SUMMARY:${habit.title.replace(/[,;]/g, ' ')}`,
       `DESCRIPTION:${description}`,
       `URL:${focusUrl}`,
-      'BEGIN:VALARM',
-      'TRIGGER:PT0M',
-      'ACTION:DISPLAY',
-      `DESCRIPTION:Time for ${habit.title.replace(/[,;]/g, ' ')}`,
-      'END:VALARM',
+      ...alarmBlock,
       'END:VEVENT',
       'END:VCALENDAR'
     ].join('\r\n');
@@ -745,40 +856,56 @@
     listEl.innerHTML = dueHabits.map(habit => {
       const entry = getLog(tk, habit.id);
       const status = entry?.status || 'pending';
+      const dailyTarget = getDailyTarget(habit);
+      const count = getLogCount(entry);
+      const isComplete = isEntryComplete(habit, entry);
+      const isSkipped = status === 'skipped';
+      const isPartial = !isComplete && !isSkipped && count > 0;
       const weeklyWins = habit.freq === 'weekly' ? getHabitWeeklyWins(habit.id) : null;
       const cardClasses = ['habit-card'];
-      if (status === 'done') cardClasses.push('is-done');
-      if (status === 'mini') cardClasses.push('is-mini');
-      if (status === 'skipped') cardClasses.push('is-skipped');
+      if (isComplete && status === 'done') cardClasses.push('is-done');
+      if (isComplete && status === 'mini') cardClasses.push('is-mini');
+      if (isSkipped) cardClasses.push('is-skipped');
       if (lastCompletedHabitId === habit.id) cardClasses.push('just-completed');
 
       let badgeHtml = '';
-      if (status === 'done') badgeHtml = '<span class="status-badge done">Done</span>';
-      else if (status === 'mini') badgeHtml = '<span class="status-badge mini">Mini win</span>';
-      else if (status === 'skipped') badgeHtml = `<span class="status-badge skipped">Skipped${entry.reason ? ` · ${escapeHtml(entry.reason)}` : ''}</span>`;
+      if (isComplete && status === 'done') badgeHtml = `<span class="status-badge done">${dailyTarget > 1 ? `${count}/${dailyTarget} Done` : 'Done'}</span>`;
+      else if (isComplete && status === 'mini') badgeHtml = `<span class="status-badge mini">${dailyTarget > 1 ? `${count}/${dailyTarget} Mini` : 'Mini win'}</span>`;
+      else if (isSkipped) badgeHtml = `<span class="status-badge skipped">Skipped${entry.reason ? ` · ${escapeHtml(entry.reason)}` : ''}</span>`;
+      else if (dailyTarget > 1) badgeHtml = `<span class="status-badge">${count}/${dailyTarget} today</span>`;
       else if (habit.freq === 'weekly') badgeHtml = `<span class="status-badge">${weeklyWins}/${habit.weeklyTarget || 3} wk</span>`;
 
-      const showMiniCallout = (state.settings.lowEnergyMode || status === 'pending') && habit.mini;
-      const actionsHtml = status === 'pending' ? `
+      const progressBarHtml = dailyTarget > 1 && !isSkipped ? `
+        <div class="rep-progress" aria-label="Daily progress ${count} of ${dailyTarget}">
+          <div class="rep-track"><div class="rep-fill ${status === 'mini' ? 'mini' : ''}" style="width:${Math.min(100, Math.round((count / dailyTarget) * 100))}%"></div></div>
+          <span class="rep-label">${count}/${dailyTarget}</span>
+        </div>
+      ` : '';
+
+      const doneLabel = dailyTarget > 1 ? `Done (+1)` : 'Done';
+      const showMiniCallout = (state.settings.lowEnergyMode || !isComplete) && habit.mini;
+      const mode = habit.reminderMode || 'fixed';
+      const actionsHtml = (!isComplete && !isSkipped) ? `
         <div class="habit-actions">
           ${state.settings.lowEnergyMode && habit.mini
             ? `<button class="btn btn-amber-soft btn-mini" data-action="mini" data-id="${habit.id}" type="button">Mini win</button>
                <button class="btn btn-primary btn-done" data-action="timer" data-id="${habit.id}" type="button">2-min timer</button>`
-            : `<button class="btn btn-primary btn-done" data-action="done" data-id="${habit.id}" type="button">Done</button>
+            : `<button class="btn btn-primary btn-done" data-action="done" data-id="${habit.id}" type="button">${doneLabel}</button>
                <button class="btn btn-amber-soft btn-mini" data-action="mini" data-id="${habit.id}" type="button">Mini (2m)</button>`
           }
         </div>
         <div class="habit-sub-actions">
           <button class="link-btn accent" data-action="timer" data-id="${habit.id}" type="button">Start timer (${state.settings.lowEnergyMode ? 2 : habit.duration}m)</button>
           <div>
-            <button class="link-btn" data-action="snooze" data-id="${habit.id}" type="button">Snooze 15m</button>
+            ${isPartial ? `<button class="link-btn" data-action="undo" data-id="${habit.id}" type="button">Undo 1</button>` : ''}
+            ${mode !== 'none' ? `<button class="link-btn" data-action="snooze" data-id="${habit.id}" type="button">Snooze 15m</button>` : ''}
             <button class="link-btn" data-action="skip" data-id="${habit.id}" type="button">Skip</button>
           </div>
         </div>
       ` : `
         <div class="habit-sub-actions">
-          <span class="pause-tag">${status === 'done' ? 'Full rep logged' : status === 'mini' ? 'Kept the chain warm' : 'No pressure—try again next time'}</span>
-          <button class="link-btn" data-action="undo" data-id="${habit.id}" type="button">Undo</button>
+          <span class="pause-tag">${isComplete && status === 'done' ? 'Full target logged' : isComplete && status === 'mini' ? 'Kept the chain warm' : 'No pressure—try again next time'}</span>
+          <button class="link-btn" data-action="undo" data-id="${habit.id}" type="button">${dailyTarget > 1 && count > 1 ? 'Undo 1' : 'Undo'}</button>
         </div>
       `;
 
@@ -791,6 +918,7 @@
             </div>
             ${badgeHtml}
           </div>
+          ${progressBarHtml}
           ${habit.anchor && !state.settings.lowEnergyMode ? `<p class="habit-anchor">${escapeHtml(habit.anchor)}</p>` : ''}
           ${showMiniCallout ? `<p class="habit-mini-callout">Mini: ${escapeHtml(habit.mini)}</p>` : ''}
           ${actionsHtml}
@@ -866,12 +994,13 @@
   let formFreq = 'daily';
   let formDays = new Set([1, 2, 3, 4, 5]);
   let formTimes = ['09:00'];
+  let formReminderMode = 'fixed';
 
   function renderTimeInputs() {
     const wrap = document.getElementById('times-list');
     wrap.innerHTML = formTimes.map((t, i) => `
       <div class="time-row">
-        <input type="time" value="${escapeHtml(t)}" data-time-index="${i}" required />
+        <input type="time" value="${escapeHtml(t)}" data-time-index="${i}" ${formReminderMode === 'fixed' ? 'required' : ''} />
         ${formTimes.length > 1 ? `<button type="button" class="icon-btn" data-remove-time="${i}" aria-label="Remove time">&times;</button>` : ''}
       </div>
     `).join('');
@@ -888,6 +1017,16 @@
     });
   }
 
+  function syncReminderUI() {
+    document.querySelectorAll('#reminder-segmented .seg-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.reminder === formReminderMode);
+    });
+    document.getElementById('reminder-fixed-wrap').hidden = formReminderMode !== 'fixed';
+    document.getElementById('reminder-random-wrap').hidden = formReminderMode !== 'random';
+    document.getElementById('reminder-none-hint').hidden = formReminderMode !== 'none';
+    renderTimeInputs();
+  }
+
   function openHabitModal(habitId = null) {
     const modal = document.getElementById('habit-modal');
     const isEdit = Boolean(habitId);
@@ -901,13 +1040,18 @@
     document.getElementById('habit-duration').value = habit?.duration ?? 15;
     document.getElementById('habit-end-date').value = habit?.endDate || '';
     document.getElementById('habit-weekly-target').value = habit?.weeklyTarget ?? 3;
+    document.getElementById('habit-daily-target').value = habit?.dailyTarget ?? 1;
+    document.getElementById('habit-window-start').value = habit?.windowStart || '09:00';
+    document.getElementById('habit-window-end').value = habit?.windowEnd || '21:00';
+    document.getElementById('habit-random-count').value = habit?.randomCount ?? (habit?.dailyTarget || 1);
     document.getElementById('btn-delete-habit').hidden = !isEdit;
 
     formFreq = habit?.freq || 'daily';
     formDays = new Set(habit?.days || [1, 2, 3, 4, 5]);
     formTimes = habit?.times?.length ? [...habit.times] : ['09:00'];
+    formReminderMode = habit?.reminderMode || 'fixed';
     syncFreqUI();
-    renderTimeInputs();
+    syncReminderUI();
     modal.hidden = false;
     setTimeout(() => document.getElementById('habit-title').focus(), 40);
   }
@@ -985,6 +1129,13 @@
       });
     });
 
+    document.querySelectorAll('#reminder-segmented .seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        formReminderMode = btn.dataset.reminder;
+        syncReminderUI();
+      });
+    });
+
     document.querySelectorAll('#weekday-pills .day-pill').forEach(pill => {
       pill.addEventListener('click', () => {
         const d = Number(pill.dataset.day);
@@ -1024,17 +1175,27 @@
         endDate: document.getElementById('habit-end-date').value,
         freq: formFreq,
         days: Array.from(formDays),
+        dailyTarget: Math.max(1, Math.min(20, Number(document.getElementById('habit-daily-target').value) || 1)),
         weeklyTarget: Math.max(1, Math.min(7, Number(document.getElementById('habit-weekly-target').value) || 3)),
-        times: cleanTimes.length ? cleanTimes : ['09:00']
+        reminderMode: formReminderMode,
+        times: cleanTimes.length ? cleanTimes : ['09:00'],
+        windowStart: document.getElementById('habit-window-start').value || '09:00',
+        windowEnd: document.getElementById('habit-window-end').value || '21:00',
+        randomCount: Math.max(1, Math.min(12, Number(document.getElementById('habit-random-count').value) || 1))
       };
       if (!payload.title) return;
       if (id) {
         const existing = state.habits.find(h => h.id === id);
         if (existing) Object.assign(existing, payload);
+        // Clear cached random times for today so updated window/count takes effect immediately
+        const tk = todayKey();
+        if (state.dailyRandomTimes?.[tk]?.[id]) {
+          delete state.dailyRandomTimes[tk][id];
+        }
         showToast('Habit updated.');
       } else {
         state.habits.unshift({ id: uid(), enabled: true, createdAt: todayKey(), ...payload });
-        showToast('Habit added! You can export a .ics alarm in Habits.');
+        showToast(payload.reminderMode === 'none' ? 'Habit added!' : 'Habit added! You can export a .ics alarm in Habits.');
       }
       saveState();
       closeHabitModal();
