@@ -788,6 +788,9 @@
     if (activeView === 'today') {
       titleEl.textContent = 'Today';
       subEl.textContent = dateStr;
+    } else if (activeView === 'calendar') {
+      titleEl.textContent = 'Calendar';
+      subEl.textContent = 'Yearly completion & missed days';
     } else if (activeView === 'habits') {
       titleEl.textContent = 'Habits';
       subEl.textContent = `${state.habits.length} total • ${state.habits.filter(h => h.enabled).length} active`;
@@ -970,9 +973,190 @@
     document.getElementById('ios-install-hint').hidden = !(isIOS && !isStandalone);
   }
 
+  // ---------- Calendar View ----------
+  let calYear = new Date().getFullYear();
+  let calMonth = new Date().getMonth(); // 0..11
+  let calSelectedDate = todayKey();
+
+  function parseDateKey(dk) {
+    const [y, m, d] = dk.split('-').map(Number);
+    return new Date(y, m - 1, d);
+  }
+
+  function getScheduledHabitsForDate(date) {
+    const dk = todayKey(date);
+    return state.habits.filter(habit => {
+      if (!habit.enabled && !getLog(dk, habit.id)) return false;
+      if (habit.createdAt && dk < habit.createdAt && !getLog(dk, habit.id)) return false;
+      if (habit.endDate && dk > habit.endDate) return false;
+      if (habit.freq === 'daily') return true;
+      if (habit.freq === 'days') return Array.isArray(habit.days) && habit.days.includes(date.getDay());
+      if (habit.freq === 'weekly') return true;
+      return true;
+    });
+  }
+
+  function getDayCompletionStatus(date) {
+    const dk = todayKey(date);
+    const tk = todayKey();
+    if (dk > tk) return { status: 'future', due: [], done: 0, total: 0 };
+    const due = getScheduledHabitsForDate(date);
+    if (due.length === 0) return { status: 'none', due: [], done: 0, total: 0 };
+    let done = 0;
+    for (const h of due) {
+      if (isEntryComplete(h, getLog(dk, h.id))) done++;
+    }
+    return {
+      status: done === due.length ? 'green' : 'red',
+      due,
+      done,
+      total: due.length
+    };
+  }
+
+  function renderCalendar() {
+    const tk = todayKey();
+    const todayDate = new Date();
+    const maxYear = todayDate.getFullYear();
+
+    document.getElementById('cal-year-label').textContent = String(calYear);
+    document.getElementById('cal-missed-year').textContent = String(calYear);
+    document.getElementById('btn-cal-next-year').disabled = calYear >= maxYear;
+
+    const monthDate = new Date(calYear, calMonth, 1);
+    document.getElementById('cal-month-label').textContent = monthDate.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+    document.getElementById('btn-cal-next-month').disabled = calYear > maxYear || (calYear === maxYear && calMonth >= todayDate.getMonth());
+
+    // Compute full-year totals and days missed per habit
+    let greenTotal = 0;
+    let redTotal = 0;
+    const habitStats = new Map();
+    for (const h of state.habits) {
+      habitStats.set(h.id, { habit: h, missed: 0, completed: 0, scheduled: 0 });
+    }
+
+    const startOfYear = new Date(calYear, 0, 1);
+    const endOfRange = calYear === maxYear ? todayDate : new Date(calYear, 11, 31);
+    if (calYear <= maxYear) {
+      for (let d = new Date(startOfYear); todayKey(d) <= todayKey(endOfRange); d.setDate(d.getDate() + 1)) {
+        const res = getDayCompletionStatus(d);
+        if (res.status === 'green') greenTotal++;
+        else if (res.status === 'red') redTotal++;
+
+        const dk = todayKey(d);
+        for (const h of res.due) {
+          const st = habitStats.get(h.id);
+          if (!st) continue;
+          st.scheduled++;
+          if (isEntryComplete(h, getLog(dk, h.id))) st.completed++;
+          else st.missed++;
+        }
+      }
+    }
+
+    document.getElementById('cal-green-total').textContent = String(greenTotal);
+    document.getElementById('cal-red-total').textContent = String(redTotal);
+
+    // Render month grid
+    const firstWeekday = new Date(calYear, calMonth, 1).getDay();
+    const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+    const cells = [];
+
+    for (let i = 0; i < firstWeekday; i++) {
+      cells.push('<div class="cal-cell is-empty" aria-hidden="true"></div>');
+    }
+
+    for (let day = 1; day <= daysInMonth; day++) {
+      const d = new Date(calYear, calMonth, day);
+      const dk = todayKey(d);
+      const res = getDayCompletionStatus(d);
+      const classes = ['cal-cell'];
+      if (res.status === 'future') classes.push('is-future');
+      if (dk === tk) classes.push('is-today');
+      if (dk === calSelectedDate) classes.push('is-selected');
+
+      let dotHtml = '<span class="cal-dot-placeholder" aria-hidden="true"></span>';
+      if (res.status === 'green') dotHtml = '<span class="cal-dot green" aria-label="All habits completed"></span>';
+      else if (res.status === 'red') dotHtml = '<span class="cal-dot red" aria-label="Not all habits completed"></span>';
+
+      const aria = res.total > 0
+        ? `${dk}: ${res.done} of ${res.total} habits completed`
+        : `${dk}: no habits scheduled`;
+
+      cells.push(`<button type="button" class="${classes.join(' ')}" data-cal-date="${dk}" aria-label="${aria}"><span>${day}</span>${dotHtml}</button>`);
+    }
+
+    document.getElementById('cal-grid').innerHTML = cells.join('');
+
+    // Render selected day details
+    const detailCard = document.getElementById('cal-day-detail');
+    if (calSelectedDate && calSelectedDate <= tk) {
+      const selDate = parseDateKey(calSelectedDate);
+      const res = getDayCompletionStatus(selDate);
+      detailCard.hidden = false;
+      document.getElementById('cal-detail-title').textContent = selDate.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+      const badgeEl = document.getElementById('cal-detail-badge');
+      if (res.status === 'green') {
+        badgeEl.className = 'status-badge done';
+        badgeEl.textContent = `${res.done}/${res.total} done`;
+      } else if (res.status === 'red') {
+        badgeEl.className = 'status-badge red';
+        badgeEl.textContent = `${res.done}/${res.total} done`;
+      } else {
+        badgeEl.className = 'status-badge';
+        badgeEl.textContent = 'No habits';
+      }
+
+      const listEl = document.getElementById('cal-detail-list');
+      if (res.due.length === 0) {
+        listEl.innerHTML = '<p class="card-copy">No habits were scheduled for this day.</p>';
+      } else {
+        listEl.innerHTML = res.due.map(h => {
+          const entry = getLog(calSelectedDate, h.id);
+          const complete = isEntryComplete(h, entry);
+          const target = getDailyTarget(h);
+          const count = getLogCount(entry);
+          let statusBadge = '<span class="status-badge red">Missed</span>';
+          if (complete && entry?.status === 'mini') statusBadge = '<span class="status-badge mini">Mini win</span>';
+          else if (complete) statusBadge = '<span class="status-badge done">Done</span>';
+          else if (entry?.status === 'skipped') statusBadge = `<span class="status-badge red">Skipped${entry.reason ? ` · ${escapeHtml(entry.reason)}` : ''}</span>`;
+          else if (count > 0 && target > 1) statusBadge = `<span class="status-badge red">${count}/${target}</span>`;
+          return `<div class="cal-detail-row"><span class="cal-detail-name">${escapeHtml(h.title)}</span>${statusBadge}</div>`;
+        }).join('');
+      }
+    } else {
+      detailCard.hidden = true;
+    }
+
+    // Render days missed per habit list
+    const missedEl = document.getElementById('cal-missed-list');
+    const sorted = Array.from(habitStats.values()).sort((a, b) => b.missed - a.missed || b.scheduled - a.scheduled);
+    if (sorted.length === 0) {
+      missedEl.innerHTML = '<p class="card-copy">Add a habit to start tracking yearly consistency.</p>';
+    } else {
+      missedEl.innerHTML = sorted.map(({ habit, missed, completed, scheduled }) => {
+        const badgeCls = missed === 0 ? 'status-badge done' : 'status-badge red';
+        const badgeTxt = `${missed} ${missed === 1 ? 'day' : 'days'} missed`;
+        const metaTxt = scheduled === 0
+          ? 'No scheduled days yet this year'
+          : `${completed}/${scheduled} completed (${Math.round((completed / scheduled) * 100)}%)`;
+        return `
+          <div class="cal-missed-row">
+            <div class="cal-missed-info">
+              <p class="cal-missed-title">${escapeHtml(habit.title)}</p>
+              <p class="cal-missed-meta">${metaTxt}</p>
+            </div>
+            <span class="${badgeCls}">${badgeTxt}</span>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
   function renderAll() {
     renderHeader();
     if (activeView === 'today') renderToday();
+    if (activeView === 'calendar') renderCalendar();
     if (activeView === 'habits') renderHabitsManage();
     if (activeView === 'settings') renderSettings();
   }
@@ -1065,6 +1249,50 @@
     // Bottom nav
     document.querySelectorAll('.nav-btn').forEach(btn => {
       btn.addEventListener('click', () => switchView(btn.dataset.view));
+    });
+
+    // Calendar navigation & day selection
+    document.getElementById('btn-cal-prev-year').addEventListener('click', () => {
+      calYear -= 1;
+      calSelectedDate = `${calYear}-${pad(calMonth + 1)}-01`;
+      renderCalendar();
+    });
+    document.getElementById('btn-cal-next-year').addEventListener('click', () => {
+      const now = new Date();
+      if (calYear < now.getFullYear()) {
+        calYear += 1;
+        if (calYear === now.getFullYear() && calMonth > now.getMonth()) {
+          calMonth = now.getMonth();
+        }
+        calSelectedDate = calYear === now.getFullYear() ? todayKey() : `${calYear}-${pad(calMonth + 1)}-01`;
+        renderCalendar();
+      }
+    });
+    document.getElementById('btn-cal-prev-month').addEventListener('click', () => {
+      if (calMonth === 0) {
+        calYear -= 1;
+        calMonth = 11;
+      } else {
+        calMonth -= 1;
+      }
+      renderCalendar();
+    });
+    document.getElementById('btn-cal-next-month').addEventListener('click', () => {
+      const now = new Date();
+      if (calYear > now.getFullYear() || (calYear === now.getFullYear() && calMonth >= now.getMonth())) return;
+      if (calMonth === 11) {
+        calYear += 1;
+        calMonth = 0;
+      } else {
+        calMonth += 1;
+      }
+      renderCalendar();
+    });
+    document.getElementById('cal-grid').addEventListener('click', e => {
+      const btn = e.target.closest('[data-cal-date]');
+      if (!btn) return;
+      calSelectedDate = btn.dataset.calDate;
+      renderCalendar();
     });
 
     // Quick add buttons

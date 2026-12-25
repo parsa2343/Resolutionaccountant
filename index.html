@@ -169,6 +169,60 @@
           </label>
         </div>
       </section>
+      <!-- View: CALENDAR -->
+      <section id="view-calendar" class="view" aria-label="Yearly completion calendar" hidden>
+        <div class="calendar-year-bar">
+          <button id="btn-cal-prev-year" class="icon-btn" type="button" aria-label="Previous year">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <div class="calendar-year-info">
+            <span id="cal-year-label" class="calendar-year-label">2026</span>
+            <div class="calendar-year-stats">
+              <span class="cal-stat"><span class="cal-dot green" aria-hidden="true"></span><span id="cal-green-total">0</span> all done</span>
+              <span class="cal-stat"><span class="cal-dot red" aria-hidden="true"></span><span id="cal-red-total">0</span> missed</span>
+            </div>
+          </div>
+          <button id="btn-cal-next-year" class="icon-btn" type="button" aria-label="Next year">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+          </button>
+        </div>
+
+        <div class="settings-card cal-card">
+          <div class="cal-month-header">
+            <button id="btn-cal-prev-month" class="icon-btn btn-icon-sm" type="button" aria-label="Previous month">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+            </button>
+            <h2 id="cal-month-label" class="cal-month-label">December 2026</h2>
+            <button id="btn-cal-next-month" class="icon-btn btn-icon-sm" type="button" aria-label="Next month">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+          </div>
+
+          <div class="cal-weekdays" aria-hidden="true">
+            <span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span>
+          </div>
+          <div id="cal-grid" class="cal-grid" role="grid" aria-label="Monthly completion grid"></div>
+
+          <div class="cal-legend">
+            <span class="cal-legend-item"><span class="cal-dot green" aria-hidden="true"></span>All habits done</span>
+            <span class="cal-legend-item"><span class="cal-dot red" aria-hidden="true"></span>Not all done</span>
+          </div>
+        </div>
+
+        <div id="cal-day-detail" class="settings-card" hidden>
+          <div class="cal-detail-header">
+            <h2 id="cal-detail-title" class="card-title">Day details</h2>
+            <span id="cal-detail-badge" class="status-badge"></span>
+          </div>
+          <div id="cal-detail-list" class="cal-detail-list"></div>
+        </div>
+
+        <div class="settings-card">
+          <h2 class="card-title">Days Missed per Habit (<span id="cal-missed-year">2026</span>)</h2>
+          <p class="card-copy">Elapsed scheduled days in this year where a habit wasn't completed (from start date through today).</p>
+          <div id="cal-missed-list" class="cal-missed-list"></div>
+        </div>
+      </section>
     </main>
 
     <!-- Bottom Navigation -->
@@ -179,6 +233,13 @@
           <path d="M8.5 12.2l2.4 2.4 4.8-5"/>
         </svg>
         <span>Today</span>
+      </button>
+      <button class="nav-btn" data-view="calendar" type="button" id="nav-calendar">
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="18" rx="3"/>
+          <path d="M16 2v4M8 2v4M3 10h18"/>
+        </svg>
+        <span>Calendar</span>
       </button>
       <button class="nav-btn" data-view="habits" type="button" id="nav-habits">
         <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
