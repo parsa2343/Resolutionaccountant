@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Steady — Resolution Accountant</title>
+  <meta name="description" content="A calm, ADHD-friendly habit and New Year's resolution PWA with gentle alarms, minimum viable versions, micro-timers, and forgiving consistency." />
+  <meta name="theme-color" content="#3E6B52" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#191D1A" media="(prefers-color-scheme: dark)" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Steady" />
+
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="app-header">
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="22" height="22" fill="none">
+            <circle cx="16" cy="16" r="11" stroke="currentColor" stroke-opacity="0.35" stroke-width="2.6" stroke-dasharray="50 20" stroke-linecap="round" transform="rotate(-55 16 16)"/>
+            <path d="M10.5 16.5L14.2 20.2L22 12" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="23.5" cy="8.5" r="2" fill="#E09F3E"/>
+          </svg>
+        </div>
+        <div>
+          <h1 id="page-title" class="app-title">Today</h1>
+          <p id="header-subtitle" class="app-subtitle">Loading your plan…</p>
+        </div>
+      </div>
+
+      <button id="btn-quick-add" class="icon-btn primary-soft" aria-label="Add new habit" title="Add habit">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round">
+          <path d="M12 5v14M5 12h14"/>
+        </svg>
+      </button>
+    </header>
+
+    <!-- Main Scroll Area -->
+    <main id="main-content" class="main-content">
+      <!-- View: TODAY -->
+      <section id="view-today" class="view active" aria-label="Today's habits">
+        <div class="consistency-strip" id="consistency-strip">
+          <div class="consistency-main">
+            <div class="consistency-score-wrap">
+              <span id="weekly-score" class="consistency-score">0/0</span>
+              <span class="consistency-label">this week</span>
+            </div>
+            <p id="consistency-message" class="consistency-message">One small win starts the momentum.</p>
+          </div>
+          <div class="week-dots" id="week-dots" aria-label="Last 7 days progress"></div>
+        </div>
+
+        <div class="today-controls">
+          <button id="btn-low-energy" class="toggle-chip" type="button" aria-pressed="false">
+            <span class="chip-dot" aria-hidden="true"></span>
+            <span>Low-energy mode</span>
+          </button>
+          <span id="next-alarm-pill" class="next-alarm-pill" hidden></span>
+        </div>
+
+        <div id="today-list" class="habit-list" role="list"></div>
+        <div id="today-empty" class="empty-state" hidden>
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 48 48" width="44" height="44" fill="none">
+              <circle cx="24" cy="24" r="18" stroke="currentColor" stroke-opacity="0.25" stroke-width="2.5"/>
+              <path d="M16 24.5l5.2 5.2L32 18.5" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <h2 class="empty-title">No habits due right now</h2>
+          <p class="empty-copy">Keep it calm and focused—1 to 3 habits is plenty to build a lasting New Year's resolution.</p>
+          <button class="btn btn-primary" id="btn-empty-add" type="button">Add your first habit</button>
+        </div>
+      </section>
+
+      <!-- View: HABITS -->
+      <section id="view-habits" class="view" aria-label="Manage habits" hidden>
+        <div class="section-intro">
+          <p class="section-copy">Define what matters, pick a <strong>2-minute minimum</strong> for tough days, and export a <strong>.ics calendar alert</strong> so your phone rings even when this app is closed.</p>
+        </div>
+        <div id="habits-manage-list" class="habit-list" role="list"></div>
+        <button id="btn-habits-add" class="btn btn-dashed full-width" type="button">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+          <span>New resolution habit</span>
+        </button>
+      </section>
+
+      <!-- View: ALARMS & SETTINGS -->
+      <section id="view-settings" class="view" aria-label="Alarms and settings" hidden>
+        <div class="settings-card">
+          <div class="settings-card-header">
+            <div>
+              <h2 class="card-title">Ring &amp; Vibrate Alarms</h2>
+              <p class="card-copy">Alerts work automatically while the app is open, with rotating cues so they don't fade into background noise.</p>
+            </div>
+            <span id="notif-status-badge" class="status-badge">Off</span>
+          </div>
+
+          <div class="settings-actions">
+            <button id="btn-enable-notifs" class="btn btn-primary" type="button">Enable notifications</button>
+            <button id="btn-test-alarm" class="btn btn-secondary" type="button">Test ring &amp; vibrate</button>
+          </div>
+
+          <div class="divider"></div>
+
+          <label class="setting-row" for="select-tone">
+            <span>Alarm tone</span>
+            <select id="select-tone" class="select-input">
+              <option value="marimba">Soft Marimba</option>
+              <option value="chime">Clear Bell</option>
+              <option value="pulse">Urgent Pulse</option>
+            </select>
+          </label>
+
+          <label class="setting-row" for="toggle-vibrate">
+            <span>Vibrate phone (Android)</span>
+            <input id="toggle-vibrate" type="checkbox" class="switch-input" checked />
+          </label>
+
+          <label class="setting-row" for="toggle-rotating">
+            <span>Rotate prompt messages</span>
+            <input id="toggle-rotating" type="checkbox" class="switch-input" checked />
+          </label>
+
+          <label class="setting-row" for="select-followup">
+            <span>Anti-dismiss check-back</span>
+            <select id="select-followup" class="select-input">
+              <option value="0">Off</option>
+              <option value="5">After 5 min</option>
+              <option value="10" selected>After 10 min</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="settings-card info-card">
+          <h2 class="card-title">Guaranteed Lock-Screen Ringing</h2>
+          <p class="card-copy">Because this PWA runs on GitHub Pages with no backend server, mobile browsers pause background timers when the app is closed. For reliable ringing &amp; vibration even in Do Not Disturb, tap <strong>Calendar (.ics)</strong> on any habit in the Habits tab to add a recurring OS alarm that links straight back to your micro-timer here.</p>
+          <button id="btn-install-pwa" class="btn btn-secondary full-width" type="button" hidden>Install app to Home Screen</button>
+          <p id="ios-install-hint" class="tiny-hint" hidden>On iPhone/iPad: tap Safari's Share icon → <strong>Add to Home Screen</strong>.</p>
+        </div>
+
+        <div class="settings-card">
+          <h2 class="card-title">Your Data (Private &amp; Local)</h2>
+          <p class="card-copy">Everything stays on this device in local storage. Back it up anytime.</p>
+          <div class="settings-actions">
+            <button id="btn-export-json" class="btn btn-secondary" type="button">Export backup</button>
+            <label class="btn btn-secondary file-btn" for="input-import-json">
+              <span>Import backup</span>
+              <input id="input-import-json" type="file" accept="application/json" hidden />
+            </label>
+          </div>
+          <div class="divider"></div>
+          <label class="setting-row" for="toggle-theme">
+            <span>Dark mode</span>
+            <input id="toggle-theme" type="checkbox" class="switch-input" />
+          </label>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Navigation -->
+    <nav class="bottom-nav" aria-label="Primary navigation">
+      <button class="nav-btn active" data-view="today" type="button" id="nav-today">
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="9"/>
+          <path d="M8.5 12.2l2.4 2.4 4.8-5"/>
+        </svg>
+        <span>Today</span>
+      </button>
+      <button class="nav-btn" data-view="habits" type="button" id="nav-habits">
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 6h16M4 12h10M4 18h14"/>
+        </svg>
+        <span>Habits</span>
+      </button>
+      <button class="nav-btn" data-view="settings" type="button" id="nav-settings">
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 8a6 6 0 00-12 0c0 7-3 9-3 9h18s-3-2-3-9"/>
+          <path d="M13.73 21a2 2 0 01-3.46 0"/>
+        </svg>
+        <span>Alarms</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Modal: Add / Edit Habit -->
+  <div id="habit-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="habit-modal-title" hidden>
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="habit-modal-title" class="modal-title">New habit</h2>
+        <button id="btn-close-habit-modal" class="icon-btn" type="button" aria-label="Close">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M6 6l12 12M18 6L6 18"/>
+          </svg>
+        </button>
+      </div>
+      <form id="habit-form" class="habit-form">
+        <input type="hidden" id="habit-id" />
+
+        <div class="field">
+          <label for="habit-title">What is the habit?</label>
+          <input id="habit-title" type="text" required maxlength="60" placeholder="e.g., Read 15 pages" />
+        </div>
+
+        <div class="field">
+          <label for="habit-mini">2-minute fallback (for low-energy days)</label>
+          <input id="habit-mini" type="text" maxlength="80" placeholder="e.g., Read just 1 paragraph" />
+          <span class="field-hint">Still counts as a win when starting feels hard.</span>
+        </div>
+
+        <div class="field">
+          <label for="habit-anchor">Cue / Anchor (optional)</label>
+          <input id="habit-anchor" type="text" maxlength="80" placeholder="e.g., After morning coffee, at desk" />
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="habit-duration">Duration (min)</label>
+            <input id="habit-duration" type="number" min="1" max="180" value="15" />
+          </div>
+          <div class="field">
+            <label for="habit-end-date">Run until (optional)</label>
+            <input id="habit-end-date" type="date" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Frequency</label>
+          <div class="segmented" id="freq-segmented" role="group" aria-label="Habit frequency">
+            <button type="button" data-freq="daily" class="seg-btn active">Daily</button>
+            <button type="button" data-freq="days" class="seg-btn">Specific days</button>
+            <button type="button" data-freq="weekly" class="seg-btn">X / week</button>
+          </div>
+        </div>
+
+        <div id="days-picker" class="field" hidden>
+          <label>Which days?</label>
+          <div class="weekday-pills" id="weekday-pills">
+            <button type="button" data-day="1" class="day-pill">M</button>
+            <button type="button" data-day="2" class="day-pill">T</button>
+            <button type="button" data-day="3" class="day-pill">W</button>
+            <button type="button" data-day="4" class="day-pill">T</button>
+            <button type="button" data-day="5" class="day-pill">F</button>
+            <button type="button" data-day="6" class="day-pill">S</button>
+            <button type="button" data-day="0" class="day-pill">S</button>
+          </div>
+        </div>
+
+        <div id="weekly-target-wrap" class="field" hidden>
+          <label for="habit-weekly-target">Target times per week</label>
+          <input id="habit-weekly-target" type="number" min="1" max="7" value="3" />
+        </div>
+
+        <div class="field">
+          <label for="habit-times">Reminder time(s)</label>
+          <div id="times-list" class="times-list"></div>
+          <button type="button" id="btn-add-time" class="btn btn-secondary btn-sm">+ Add another time</button>
+        </div>
+
+        <div class="form-footer">
+          <button type="button" id="btn-delete-habit" class="btn btn-danger-ghost" hidden>Delete</button>
+          <div class="form-footer-right">
+            <button type="button" id="btn-cancel-habit" class="btn btn-secondary">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save habit</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Skip Reason -->
+  <div id="skip-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="skip-modal-title" hidden>
+    <div class="modal-sheet modal-compact">
+      <div class="modal-header">
+        <h2 id="skip-modal-title" class="modal-title">Why skip today?</h2>
+        <button id="btn-close-skip-modal" class="icon-btn" type="button" aria-label="Close">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M6 6l12 12M18 6L6 18"/>
+          </svg>
+        </button>
+      </div>
+      <p class="modal-copy">No guilt—this helps spot patterns so you can adjust the time or size.</p>
+      <div class="reason-grid" id="reason-grid">
+        <button type="button" class="reason-btn" data-reason="Wrong time">Wrong time</button>
+        <button type="button" class="reason-btn" data-reason="Too big">Too big</button>
+        <button type="button" class="reason-btn" data-reason="Low energy">Low energy</button>
+        <button type="button" class="reason-btn" data-reason="Hyperfocused">Hyperfocused</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Overlay: Focus Micro-Timer -->
+  <div id="timer-overlay" class="overlay-screen" role="dialog" aria-modal="true" aria-labelledby="timer-habit-title" hidden>
+    <div class="overlay-inner">
+      <button id="btn-close-timer" class="icon-btn overlay-close" type="button" aria-label="Close timer">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+          <path d="M6 6l12 12M18 6L6 18"/>
+        </svg>
+      </button>
+
+      <p class="overlay-eyebrow">Focus Timer</p>
+      <h2 id="timer-habit-title" class="overlay-title">Read 15 pages</h2>
+      <p id="timer-habit-cue" class="overlay-cue"></p>
+
+      <div class="timer-ring-wrap">
+        <svg class="timer-ring" viewBox="0 0 220 220" width="220" height="220">
+          <circle class="timer-ring-track" cx="110" cy="110" r="96" stroke-width="10" fill="none"/>
+          <circle id="timer-ring-progress" class="timer-ring-progress" cx="110" cy="110" r="96" stroke-width="10" fill="none" stroke-linecap="round" transform="rotate(-90 110 110)"/>
+        </svg>
+        <div id="timer-display" class="timer-display">15:00</div>
+      </div>
+
+      <div class="timer-actions">
+        <button id="btn-timer-toggle" class="btn btn-primary btn-lg" type="button">Pause</button>
+        <button id="btn-timer-plus" class="btn btn-secondary btn-lg" type="button">+1 min</button>
+      </div>
+      <div class="timer-secondary-actions">
+        <button id="btn-timer-mini" class="btn btn-amber-soft" type="button">Log mini version</button>
+        <button id="btn-timer-finish" class="btn btn-ghost" type="button">Mark done now</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Overlay: Active Ringing Alarm -->
+  <div id="alarm-overlay" class="overlay-screen alarm-screen" role="alertdialog" aria-modal="true" aria-labelledby="alarm-title" hidden>
+    <div class="overlay-inner">
+      <div class="alarm-pulse-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 8a6 6 0 00-12 0c0 7-3 9-3 9h18s-3-2-3-9"/>
+          <path d="M13.73 21a2 2 0 01-3.46 0"/>
+        </svg>
+      </div>
+      <p id="alarm-eyebrow" class="overlay-eyebrow">Time for your habit</p>
+      <h2 id="alarm-title" class="overlay-title">Habit name</h2>
+      <p id="alarm-prompt" class="overlay-cue"></p>
+
+      <div class="alarm-buttons">
+        <button id="btn-alarm-start" class="btn btn-primary btn-lg full-width" type="button">Start focus timer</button>
+        <button id="btn-alarm-done" class="btn btn-secondary btn-lg full-width" type="button">Done already</button>
+        <button id="btn-alarm-mini" class="btn btn-amber-soft btn-lg full-width" type="button">Do 2-min mini version</button>
+        <div class="alarm-sub-row">
+          <button id="btn-alarm-snooze" class="btn btn-ghost" type="button">Snooze 15m</button>
+          <button id="btn-alarm-dismiss" class="btn btn-ghost" type="button">Dismiss</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

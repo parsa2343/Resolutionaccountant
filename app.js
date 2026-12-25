@@ -1,0 +1,1248 @@
+(() => {
+  'use strict';
+
+  const STORAGE_KEY = 'steady_resolution_accountant_v1';
+  const RING_CIRCUMFERENCE = 2 * Math.PI * 96; // 603.185
+
+  const ROTATING_PROMPTS = [
+    'Just start for 2 minutes—you can stop after that.',
+    'Future you will be really glad you touched this today.',
+    'Tiny version still counts as a real win.',
+    'One calm rep builds the habit loop.',
+    'No perfection needed. Show up for a minute.'
+  ];
+
+  const DAY_SHORT = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+  const DAY_ICAL = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+
+  function defaultState() {
+    return {
+      habits: [
+        {
+          id: uid(),
+          title: 'Move my body',
+          mini: 'Put on shoes and stretch for 2 minutes',
+          anchor: 'After morning coffee, in the living room',
+          freq: 'daily',
+          days: [1, 2, 3, 4, 5, 6, 0],
+          weeklyTarget: 7,
+          times: ['09:00'],
+          duration: 20,
+          endDate: '',
+          enabled: true,
+          createdAt: todayKey()
+        },
+        {
+          id: uid(),
+          title: 'Read 10 pages',
+          mini: 'Read just 1 paragraph before bed',
+          anchor: 'After brushing teeth, on the couch',
+          freq: 'weekly',
+          days: [1, 3, 5],
+          weeklyTarget: 4,
+          times: ['21:00'],
+          duration: 15,
+          endDate: '',
+          enabled: true,
+          createdAt: todayKey()
+        }
+      ],
+      logs: {}, // { 'YYYY-MM-DD': { [habitId]: { status: 'done'|'mini'|'skipped', reason?: string, at: string } } }
+      settings: {
+        tone: 'marimba',
+        vibrate: true,
+        rotatingPrompts: true,
+        followUpMinutes: 10,
+        lowEnergyMode: false,
+        theme: 'auto'
+      },
+      firedAlarms: {} // { 'YYYY-MM-DD|habitId|HH:MM': true }
+    };
+  }
+
+  let state = loadState();
+  let activeView = 'today';
+  let deferredInstallPrompt = null;
+  let audioCtx = null;
+  let alarmLoopTimer = null;
+  let vibrateLoopTimer = null;
+  let currentAlarmHabitId = null;
+  let skipTargetHabitId = null;
+  let lastCompletedHabitId = null;
+
+  // Snooze & follow-up queues (in-memory while app is open)
+  const pendingFollowUps = new Map(); // habitId -> timestamp ms
+
+  // Micro-timer state
+  let timerState = {
+    habitId: null,
+    totalSec: 900,
+    remainingSec: 900,
+    running: false,
+    intervalId: null
+  };
+
+  // ---------- Utility Helpers ----------
+  function uid() {
+    return 'h_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  }
+
+  function pad(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function todayKey(date = new Date()) {
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
+  function timeKey(date = new Date()) {
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function formatDisplayTime(hhmm) {
+    if (!hhmm || !hhmm.includes(':')) return hhmm;
+    const [h, m] = hhmm.split(':').map(Number);
+    const suffix = h >= 12 ? 'PM' : 'AM';
+    const hour12 = h % 12 || 12;
+    return `${hour12}:${pad(m)} ${suffix}`;
+  }
+
+  function escapeHtml(str) {
+    const div = document.createElement('div');
+    div.textContent = str ?? '';
+    return div.innerHTML;
+  }
+
+  function loadState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return defaultState();
+      const parsed = JSON.parse(raw);
+      return {
+        ...defaultState(),
+        ...parsed,
+        settings: { ...defaultState().settings, ...(parsed.settings || {}) },
+        logs: parsed.logs || {},
+        firedAlarms: parsed.firedAlarms || {}
+      };
+    } catch {
+      return defaultState();
+    }
+  }
+
+  function saveState() {
+    // Prune old firedAlarms keys beyond today
+    const tk = todayKey();
+    const cleaned = {};
+    for (const key of Object.keys(state.firedAlarms || {})) {
+      if (key.startsWith(tk + '|')) cleaned[key] = true;
+    }
+    state.firedAlarms = cleaned;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  }
+
+  function isHabitScheduledOn(habit, date = new Date()) {
+    if (!habit.enabled) return false;
+    const dk = todayKey(date);
+    if (habit.endDate && dk > habit.endDate) return false;
+    if (habit.freq === 'daily') return true;
+    if (habit.freq === 'days') return Array.isArray(habit.days) && habit.days.includes(date.getDay());
+    if (habit.freq === 'weekly') return true; // flexible weekly target shows each day until hit
+    return true;
+  }
+
+  function getLog(dk, habitId) {
+    return state.logs[dk]?.[habitId] || null;
+  }
+
+  function setLog(dk, habitId, entry) {
+    if (!state.logs[dk]) state.logs[dk] = {};
+    if (entry === null) {
+      delete state.logs[dk][habitId];
+    } else {
+      state.logs[dk][habitId] = { ...entry, at: new Date().toISOString() };
+    }
+    saveState();
+  }
+
+  function getLast7Days() {
+    const days = [];
+    const now = new Date();
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(now);
+      d.setDate(now.getDate() - i);
+      days.push(d);
+    }
+    return days;
+  }
+
+  function getHabitWeeklyWins(habitId) {
+    return getLast7Days().reduce((acc, d) => {
+      const entry = getLog(todayKey(d), habitId);
+      return acc + (entry && (entry.status === 'done' || entry.status === 'mini') ? 1 : 0);
+    }, 0);
+  }
+
+  function computeWeeklyConsistency() {
+    const days = getLast7Days();
+    let expected = 0;
+    let completed = 0;
+
+    for (const habit of state.habits.filter(h => h.enabled)) {
+      if (habit.freq === 'weekly') {
+        const target = Math.max(1, Number(habit.weeklyTarget) || 3);
+        const wins = getHabitWeeklyWins(habit.id);
+        expected += target;
+        completed += Math.min(wins, target);
+      } else {
+        for (const d of days) {
+          if (isHabitScheduledOn(habit, d)) {
+            expected += 1;
+            const entry = getLog(todayKey(d), habit.id);
+            if (entry && (entry.status === 'done' || entry.status === 'mini')) {
+              completed += 1;
+            }
+          }
+        }
+      }
+    }
+    return { completed, expected };
+  }
+
+  function formatScheduleSummary(habit) {
+    const timesText = (habit.times || []).map(formatDisplayTime).join(', ');
+    let freqText = 'Daily';
+    if (habit.freq === 'days') {
+      freqText = (habit.days || []).map(d => DAY_SHORT[d]).join(' · ') || 'No days';
+    } else if (habit.freq === 'weekly') {
+      freqText = `${habit.weeklyTarget || 3}×/week`;
+    }
+    const parts = [freqText];
+    if (timesText) parts.push(timesText);
+    if (habit.duration) parts.push(`${habit.duration} min`);
+    return parts.join(' • ');
+  }
+
+  function pickPrompt(habit) {
+    if (!state.settings.rotatingPrompts) {
+      return habit.anchor || habit.mini || 'Take one calm step right now.';
+    }
+    const idx = Math.floor((Date.now() / 60000 + habit.title.length) % ROTATING_PROMPTS.length);
+    return habit.anchor ? `${habit.anchor} — ${ROTATING_PROMPTS[idx]}` : ROTATING_PROMPTS[idx];
+  }
+
+  // ---------- Toast ----------
+  let toastTimeout = null;
+  function showToast(message) {
+    const el = document.getElementById('toast');
+    el.textContent = message;
+    el.hidden = false;
+    clearTimeout(toastTimeout);
+    toastTimeout = setTimeout(() => {
+      el.hidden = true;
+    }, 2800);
+  }
+
+  // ---------- Theme ----------
+  function applyTheme() {
+    const pref = state.settings.theme;
+    const isDark = pref === 'dark' || (pref === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
+    const toggle = document.getElementById('toggle-theme');
+    if (toggle) toggle.checked = isDark;
+  }
+
+  // ---------- Web Audio & Vibration ----------
+  function ensureAudioContext() {
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) audioCtx = new Ctx();
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  }
+
+  function playToneOnce(toneName = state.settings.tone) {
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    const notes = {
+      marimba: [
+        { freq: 523.25, t: 0, d: 0.24, g: 0.2 },
+        { freq: 659.25, t: 0.14, d: 0.28, g: 0.18 },
+        { freq: 783.99, t: 0.28, d: 0.38, g: 0.16 }
+      ],
+      chime: [
+        { freq: 880, t: 0, d: 0.55, g: 0.18 },
+        { freq: 1174.66, t: 0.18, d: 0.65, g: 0.14 }
+      ],
+      pulse: [
+        { freq: 680, t: 0, d: 0.14, g: 0.24 },
+        { freq: 680, t: 0.2, d: 0.14, g: 0.24 },
+        { freq: 880, t: 0.4, d: 0.22, g: 0.22 }
+      ]
+    };
+
+    const seq = notes[toneName] || notes.marimba;
+    seq.forEach(n => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = toneName === 'pulse' ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(n.freq, now + n.t);
+      gain.gain.setValueAtTime(0.0001, now + n.t);
+      gain.gain.linearRampToValueAtTime(n.g, now + n.t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + n.t + n.d);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + n.t);
+      osc.stop(now + n.t + n.d + 0.03);
+    });
+  }
+
+  function playRewardChime() {
+    const ctx = ensureAudioContext();
+    if (ctx) {
+      const now = ctx.currentTime;
+      [523.25, 659.25, 1046.5].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + i * 0.07);
+        gain.gain.setValueAtTime(0.0001, now + i * 0.07);
+        gain.gain.linearRampToValueAtTime(0.14, now + i * 0.07 + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.07 + 0.28);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + i * 0.07);
+        osc.stop(now + i * 0.07 + 0.3);
+      });
+    }
+    if (state.settings.vibrate && navigator.vibrate) {
+      navigator.vibrate([25, 35, 35]);
+    }
+  }
+
+  function startAlarmFeedback() {
+    stopAlarmFeedback();
+    playToneOnce();
+    alarmLoopTimer = setInterval(() => playToneOnce(), 2600);
+    if (state.settings.vibrate && navigator.vibrate) {
+      navigator.vibrate([280, 140, 280, 140, 420]);
+      vibrateLoopTimer = setInterval(() => {
+        if (navigator.vibrate) navigator.vibrate([280, 140, 280]);
+      }, 2600);
+    }
+  }
+
+  function stopAlarmFeedback() {
+    clearInterval(alarmLoopTimer);
+    clearInterval(vibrateLoopTimer);
+    alarmLoopTimer = null;
+    vibrateLoopTimer = null;
+    if (navigator.vibrate) navigator.vibrate(0);
+  }
+
+  // ---------- Notifications ----------
+  function updateNotifStatusUI() {
+    const badge = document.getElementById('notif-status-badge');
+    const btn = document.getElementById('btn-enable-notifs');
+    if (!('Notification' in window)) {
+      badge.textContent = 'Unsupported';
+      badge.className = 'status-badge';
+      btn.disabled = true;
+      btn.textContent = 'Not supported here';
+      return;
+    }
+    const perm = Notification.permission;
+    if (perm === 'granted') {
+      badge.textContent = 'Ready';
+      badge.className = 'status-badge done';
+      btn.textContent = 'Notifications enabled';
+    } else if (perm === 'denied') {
+      badge.textContent = 'Blocked';
+      badge.className = 'status-badge skipped';
+      btn.textContent = 'Blocked in browser';
+    } else {
+      badge.textContent = 'Off';
+      badge.className = 'status-badge';
+      btn.textContent = 'Enable notifications';
+    }
+  }
+
+  async function requestNotificationPermission() {
+    ensureAudioContext();
+    if (!('Notification' in window)) {
+      showToast('This browser does not support notifications.');
+      return;
+    }
+    try {
+      const result = await Notification.requestPermission();
+      updateNotifStatusUI();
+      if (result === 'granted') {
+        playRewardChime();
+        showToast('Notifications enabled! Keep tab open or use .ics for background.');
+      } else {
+        showToast('Permission not granted—in-app ringing & .ics still work.');
+      }
+    } catch {
+      showToast('Could not request notification permission.');
+    }
+  }
+
+  function sendSystemNotification(habit, bodyText) {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    const options = {
+      body: bodyText,
+      icon: './icons/icon-192.png',
+      badge: './icons/icon-192.png',
+      tag: `steady-${habit.id}`,
+      renotify: true,
+      vibrate: state.settings.vibrate ? [240, 120, 240] : undefined,
+      data: { habitId: habit.id }
+    };
+    if (navigator.serviceWorker?.controller) {
+      navigator.serviceWorker.ready.then(reg => {
+        reg.showNotification(habit.title, options).catch(() => {});
+      });
+    } else {
+      try {
+        const n = new Notification(habit.title, options);
+        n.onclick = () => {
+          window.focus();
+          openTimer(habit.id);
+        };
+      } catch {
+        // Fallback handled by in-app alarm overlay
+      }
+    }
+  }
+
+  // ---------- Alarm Engine ----------
+  function triggerAlarm(habit, isFollowUp = false) {
+    currentAlarmHabitId = habit.id;
+    const prompt = isFollowUp
+      ? 'Quick check-back: did you get a chance to start yet?'
+      : pickPrompt(habit);
+
+    document.getElementById('alarm-eyebrow').textContent = isFollowUp ? 'Gentle Check-back' : 'Time for your habit';
+    document.getElementById('alarm-title').textContent = habit.title;
+    document.getElementById('alarm-prompt').textContent = prompt;
+    const miniBtn = document.getElementById('btn-alarm-mini');
+    miniBtn.textContent = habit.mini ? `Mini: ${habit.mini}` : 'Do 2-min mini version';
+    document.getElementById('alarm-overlay').hidden = false;
+
+    startAlarmFeedback();
+    sendSystemNotification(habit, prompt);
+  }
+
+  function closeAlarmOverlay() {
+    stopAlarmFeedback();
+    document.getElementById('alarm-overlay').hidden = true;
+    currentAlarmHabitId = null;
+  }
+
+  function scheduleFollowUp(habitId, minutes) {
+    if (!minutes || minutes <= 0) return;
+    pendingFollowUps.set(habitId, Date.now() + minutes * 60 * 1000);
+  }
+
+  function checkDueAlarms() {
+    const now = new Date();
+    const tk = todayKey(now);
+    const hm = timeKey(now);
+
+    // 1. Check scheduled reminders
+    for (const habit of state.habits) {
+      if (!isHabitScheduledOn(habit, now)) continue;
+      const entry = getLog(tk, habit.id);
+      if (entry && (entry.status === 'done' || entry.status === 'mini')) continue;
+
+      for (const t of habit.times || []) {
+        if (t === hm) {
+          const alarmKey = `${tk}|${habit.id}|${t}`;
+          if (!state.firedAlarms[alarmKey]) {
+            state.firedAlarms[alarmKey] = true;
+            saveState();
+            if (document.getElementById('alarm-overlay').hidden) {
+              triggerAlarm(habit, false);
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Check snooze / anti-dismiss follow-ups
+    const nowMs = Date.now();
+    for (const [habitId, dueMs] of pendingFollowUps.entries()) {
+      if (nowMs >= dueMs) {
+        pendingFollowUps.delete(habitId);
+        const habit = state.habits.find(h => h.id === habitId);
+        const entry = getLog(tk, habitId);
+        if (habit && !(entry && (entry.status === 'done' || entry.status === 'mini'))) {
+          if (document.getElementById('alarm-overlay').hidden) {
+            triggerAlarm(habit, true);
+          }
+        }
+      }
+    }
+
+    renderNextAlarmPill();
+  }
+
+  function getNextAlarmToday() {
+    const now = new Date();
+    const tk = todayKey(now);
+    const currentMin = now.getHours() * 60 + now.getMinutes();
+    let best = null;
+
+    for (const habit of state.habits) {
+      if (!isHabitScheduledOn(habit, now)) continue;
+      const entry = getLog(tk, habit.id);
+      if (entry && (entry.status === 'done' || entry.status === 'mini')) continue;
+      for (const t of habit.times || []) {
+        const [h, m] = t.split(':').map(Number);
+        const total = h * 60 + m;
+        if (total > currentMin && (!best || total < best.total)) {
+          best = { total, time: t, title: habit.title };
+        }
+      }
+    }
+    return best;
+  }
+
+  function renderNextAlarmPill() {
+    const pill = document.getElementById('next-alarm-pill');
+    if (!pill) return;
+    const next = getNextAlarmToday();
+    if (!next) {
+      pill.hidden = true;
+      return;
+    }
+    pill.hidden = false;
+    pill.textContent = `Next: ${formatDisplayTime(next.time)}`;
+  }
+
+  // ---------- Focus Micro-Timer ----------
+  function openTimer(habitId) {
+    const habit = state.habits.find(h => h.id === habitId);
+    if (!habit) return;
+    stopTimer();
+    const mins = state.settings.lowEnergyMode ? 2 : Math.max(1, Number(habit.duration) || 10);
+    timerState.habitId = habitId;
+    timerState.totalSec = mins * 60;
+    timerState.remainingSec = mins * 60;
+    timerState.running = true;
+
+    document.getElementById('timer-habit-title').textContent = habit.title;
+    document.getElementById('timer-habit-cue').textContent = state.settings.lowEnergyMode && habit.mini
+      ? `Mini version: ${habit.mini}`
+      : (habit.anchor || 'Just focus until the soft chime.');
+    document.getElementById('btn-timer-mini').hidden = false;
+    document.getElementById('btn-timer-toggle').textContent = 'Pause';
+    document.getElementById('timer-overlay').hidden = false;
+
+    const ring = document.getElementById('timer-ring-progress');
+    ring.style.strokeDasharray = `${RING_CIRCUMFERENCE}`;
+    updateTimerUI();
+
+    ensureAudioContext();
+    timerState.intervalId = setInterval(() => {
+      if (!timerState.running) return;
+      timerState.remainingSec = Math.max(0, timerState.remainingSec - 1);
+      updateTimerUI();
+      if (timerState.remainingSec === 0) {
+        stopTimer();
+        playRewardChime();
+        completeHabit(timerState.habitId, state.settings.lowEnergyMode ? 'mini' : 'done');
+        document.getElementById('timer-overlay').hidden = true;
+      }
+    }, 1000);
+  }
+
+  function updateTimerUI() {
+    const mins = Math.floor(timerState.remainingSec / 60);
+    const secs = timerState.remainingSec % 60;
+    document.getElementById('timer-display').textContent = `${pad(mins)}:${pad(secs)}`;
+    const fraction = timerState.totalSec > 0 ? timerState.remainingSec / timerState.totalSec : 0;
+    const offset = RING_CIRCUMFERENCE * (1 - fraction);
+    document.getElementById('timer-ring-progress').style.strokeDashoffset = `${offset}`;
+  }
+
+  function stopTimer() {
+    clearInterval(timerState.intervalId);
+    timerState.intervalId = null;
+    timerState.running = false;
+  }
+
+  // ---------- Habit Completion ----------
+  function completeHabit(habitId, status = 'done', reason = '') {
+    const tk = todayKey();
+    pendingFollowUps.delete(habitId);
+    if (status === 'undo') {
+      setLog(tk, habitId, null);
+      showToast('Marked back as pending.');
+    } else {
+      setLog(tk, habitId, reason ? { status, reason } : { status });
+      if (status === 'done') {
+        lastCompletedHabitId = habitId;
+        playRewardChime();
+        showToast('Nice! Full win logged.');
+      } else if (status === 'mini') {
+        lastCompletedHabitId = habitId;
+        playRewardChime();
+        showToast('Mini version counts! Momentum kept alive.');
+      } else if (status === 'skipped') {
+        showToast(`Skipped (${reason || 'no pressure'}).`);
+      }
+    }
+    renderAll();
+  }
+
+  // ---------- ICS Calendar Export ----------
+  function exportHabitToICS(habit) {
+    const firstTime = (habit.times && habit.times[0]) || '09:00';
+    const [hh, mm] = firstTime.split(':').map(Number);
+    const start = new Date();
+    start.setHours(hh, mm, 0, 0);
+    if (start.getTime() < Date.now() - 60000) {
+      start.setDate(start.getDate() + 1);
+    }
+    const end = new Date(start.getTime() + (Math.max(5, Number(habit.duration) || 15)) * 60000);
+
+    const fmtLocal = d => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}T${pad(d.getHours())}${pad(d.getMinutes())}00`;
+
+    let rrule = 'FREQ=DAILY';
+    if (habit.freq === 'days' && habit.days?.length) {
+      rrule = `FREQ=WEEKLY;BYDAY=${habit.days.map(d => DAY_ICAL[d]).join(',')}`;
+    } else if (habit.freq === 'weekly') {
+      rrule = 'FREQ=DAILY';
+    }
+    if (habit.endDate) {
+      const ed = habit.endDate.replace(/-/g, '');
+      rrule += `;UNTIL=${ed}T235959Z`;
+    }
+
+    const baseUrl = window.location.href.split('#')[0];
+    const focusUrl = `${baseUrl}#focus=${encodeURIComponent(habit.id)}`;
+    const descParts = [];
+    if (habit.mini) descParts.push(`2-min fallback: ${habit.mini}`);
+    if (habit.anchor) descParts.push(`Cue: ${habit.anchor}`);
+    descParts.push(`Open Steady timer: ${focusUrl}`);
+    const description = descParts.join('\\n');
+
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//Steady Resolution Accountant//EN',
+      'CALSCALE:GREGORIAN',
+      'BEGIN:VEVENT',
+      `UID:${habit.id}@steady.local`,
+      `DTSTAMP:${fmtLocal(new Date())}Z`,
+      `DTSTART:${fmtLocal(start)}`,
+      `DTEND:${fmtLocal(end)}`,
+      `RRULE:${rrule}`,
+      `SUMMARY:${habit.title.replace(/[,;]/g, ' ')}`,
+      `DESCRIPTION:${description}`,
+      `URL:${focusUrl}`,
+      'BEGIN:VALARM',
+      'TRIGGER:PT0M',
+      'ACTION:DISPLAY',
+      `DESCRIPTION:Time for ${habit.title.replace(/[,;]/g, ' ')}`,
+      'END:VALARM',
+      'END:VEVENT',
+      'END:VCALENDAR'
+    ].join('\r\n');
+
+    const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${habit.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'habit'}.ics`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast('Calendar alert downloaded! Open it to add OS ringing.');
+  }
+
+  // ---------- Rendering ----------
+  function renderHeader() {
+    const titleEl = document.getElementById('page-title');
+    const subEl = document.getElementById('header-subtitle');
+    const now = new Date();
+    const dateStr = now.toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
+    if (activeView === 'today') {
+      titleEl.textContent = 'Today';
+      subEl.textContent = dateStr;
+    } else if (activeView === 'habits') {
+      titleEl.textContent = 'Habits';
+      subEl.textContent = `${state.habits.length} total • ${state.habits.filter(h => h.enabled).length} active`;
+    } else {
+      titleEl.textContent = 'Alarms';
+      subEl.textContent = 'Sound, vibration & backup';
+    }
+  }
+
+  function renderConsistency() {
+    const { completed, expected } = computeWeeklyConsistency();
+    document.getElementById('weekly-score').textContent = `${completed}/${expected}`;
+    const msgEl = document.getElementById('consistency-message');
+    if (expected === 0) {
+      msgEl.textContent = 'Add a habit to start building consistency.';
+    } else {
+      const ratio = completed / expected;
+      if (ratio >= 0.85) msgEl.textContent = 'Strong rhythm. Keep it light and steady.';
+      else if (ratio >= 0.5) msgEl.textContent = 'Solid week—never miss twice beats perfection.';
+      else msgEl.textContent = 'Reset gently. A 2-minute win counts today.';
+    }
+
+    const dotsWrap = document.getElementById('week-dots');
+    const days = getLast7Days();
+    const tk = todayKey();
+    dotsWrap.innerHTML = days.map(d => {
+      const dk = todayKey(d);
+      const due = state.habits.filter(h => isHabitScheduledOn(h, d));
+      let doneCount = 0;
+      let miniCount = 0;
+      for (const h of due) {
+        const entry = getLog(dk, h.id);
+        if (entry?.status === 'done') doneCount++;
+        else if (entry?.status === 'mini') miniCount++;
+      }
+      let cls = 'week-dot';
+      if (due.length > 0 && doneCount + miniCount >= due.length) {
+        cls += miniCount > 0 && doneCount === 0 ? ' partial' : ' done';
+      } else if (doneCount + miniCount > 0) {
+        cls += ' partial';
+      }
+      if (dk === tk) cls += ' today';
+      return `<div class="week-dot-col"><div class="${cls}" title="${dk}"></div><span class="week-day-label">${DAY_SHORT[d.getDay()]}</span></div>`;
+    }).join('');
+  }
+
+  function renderToday() {
+    renderConsistency();
+    renderNextAlarmPill();
+
+    const lowBtn = document.getElementById('btn-low-energy');
+    lowBtn.setAttribute('aria-pressed', String(state.settings.lowEnergyMode));
+
+    const tk = todayKey();
+    const dueHabits = state.habits.filter(h => isHabitScheduledOn(h, new Date()));
+    const listEl = document.getElementById('today-list');
+    const emptyEl = document.getElementById('today-empty');
+
+    if (dueHabits.length === 0) {
+      listEl.innerHTML = '';
+      emptyEl.hidden = false;
+      return;
+    }
+    emptyEl.hidden = true;
+
+    listEl.innerHTML = dueHabits.map(habit => {
+      const entry = getLog(tk, habit.id);
+      const status = entry?.status || 'pending';
+      const weeklyWins = habit.freq === 'weekly' ? getHabitWeeklyWins(habit.id) : null;
+      const cardClasses = ['habit-card'];
+      if (status === 'done') cardClasses.push('is-done');
+      if (status === 'mini') cardClasses.push('is-mini');
+      if (status === 'skipped') cardClasses.push('is-skipped');
+      if (lastCompletedHabitId === habit.id) cardClasses.push('just-completed');
+
+      let badgeHtml = '';
+      if (status === 'done') badgeHtml = '<span class="status-badge done">Done</span>';
+      else if (status === 'mini') badgeHtml = '<span class="status-badge mini">Mini win</span>';
+      else if (status === 'skipped') badgeHtml = `<span class="status-badge skipped">Skipped${entry.reason ? ` · ${escapeHtml(entry.reason)}` : ''}</span>`;
+      else if (habit.freq === 'weekly') badgeHtml = `<span class="status-badge">${weeklyWins}/${habit.weeklyTarget || 3} wk</span>`;
+
+      const showMiniCallout = (state.settings.lowEnergyMode || status === 'pending') && habit.mini;
+      const actionsHtml = status === 'pending' ? `
+        <div class="habit-actions">
+          ${state.settings.lowEnergyMode && habit.mini
+            ? `<button class="btn btn-amber-soft btn-mini" data-action="mini" data-id="${habit.id}" type="button">Mini win</button>
+               <button class="btn btn-primary btn-done" data-action="timer" data-id="${habit.id}" type="button">2-min timer</button>`
+            : `<button class="btn btn-primary btn-done" data-action="done" data-id="${habit.id}" type="button">Done</button>
+               <button class="btn btn-amber-soft btn-mini" data-action="mini" data-id="${habit.id}" type="button">Mini (2m)</button>`
+          }
+        </div>
+        <div class="habit-sub-actions">
+          <button class="link-btn accent" data-action="timer" data-id="${habit.id}" type="button">Start timer (${state.settings.lowEnergyMode ? 2 : habit.duration}m)</button>
+          <div>
+            <button class="link-btn" data-action="snooze" data-id="${habit.id}" type="button">Snooze 15m</button>
+            <button class="link-btn" data-action="skip" data-id="${habit.id}" type="button">Skip</button>
+          </div>
+        </div>
+      ` : `
+        <div class="habit-sub-actions">
+          <span class="pause-tag">${status === 'done' ? 'Full rep logged' : status === 'mini' ? 'Kept the chain warm' : 'No pressure—try again next time'}</span>
+          <button class="link-btn" data-action="undo" data-id="${habit.id}" type="button">Undo</button>
+        </div>
+      `;
+
+      return `
+        <article class="${cardClasses.join(' ')}" role="listitem">
+          <div class="habit-top">
+            <div>
+              <h3 class="habit-title">${escapeHtml(habit.title)}</h3>
+              <p class="habit-meta">${escapeHtml(formatScheduleSummary(habit))}</p>
+            </div>
+            ${badgeHtml}
+          </div>
+          ${habit.anchor && !state.settings.lowEnergyMode ? `<p class="habit-anchor">${escapeHtml(habit.anchor)}</p>` : ''}
+          ${showMiniCallout ? `<p class="habit-mini-callout">Mini: ${escapeHtml(habit.mini)}</p>` : ''}
+          ${actionsHtml}
+        </article>
+      `;
+    }).join('');
+
+    lastCompletedHabitId = null;
+  }
+
+  function renderHabitsManage() {
+    const listEl = document.getElementById('habits-manage-list');
+    if (state.habits.length === 0) {
+      listEl.innerHTML = `<div class="empty-state"><h2 class="empty-title">No habits yet</h2><p class="empty-copy">Tap below to add your first New Year's resolution habit.</p></div>`;
+      return;
+    }
+
+    listEl.innerHTML = state.habits.map(habit => {
+      const wins = getHabitWeeklyWins(habit.id);
+      return `
+        <article class="habit-card ${habit.enabled ? '' : 'is-skipped'}" role="listitem">
+          <div class="habit-top">
+            <div>
+              <h3 class="habit-title">${escapeHtml(habit.title)}</h3>
+              <p class="habit-meta">${escapeHtml(formatScheduleSummary(habit))}${habit.endDate ? ` • Until ${habit.endDate}` : ''}</p>
+            </div>
+            <span class="status-badge ${habit.enabled ? 'done' : ''}">${habit.enabled ? `${wins} wins/7d` : 'Paused'}</span>
+          </div>
+          ${habit.mini ? `<p class="habit-mini-callout">Mini: ${escapeHtml(habit.mini)}</p>` : ''}
+          <div class="manage-actions">
+            <button class="btn btn-secondary btn-sm" data-manage="edit" data-id="${habit.id}" type="button">Edit</button>
+            <button class="btn btn-secondary btn-sm" data-manage="ics" data-id="${habit.id}" type="button">Calendar (.ics)</button>
+            <button class="btn btn-ghost btn-sm" data-manage="toggle" data-id="${habit.id}" type="button">${habit.enabled ? 'Pause' : 'Resume'}</button>
+          </div>
+        </article>
+      `;
+    }).join('');
+  }
+
+  function renderSettings() {
+    updateNotifStatusUI();
+    document.getElementById('select-tone').value = state.settings.tone;
+    document.getElementById('toggle-vibrate').checked = !!state.settings.vibrate;
+    document.getElementById('toggle-rotating').checked = !!state.settings.rotatingPrompts;
+    document.getElementById('select-followup').value = String(state.settings.followUpMinutes ?? 10);
+
+    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone;
+    document.getElementById('ios-install-hint').hidden = !(isIOS && !isStandalone);
+  }
+
+  function renderAll() {
+    renderHeader();
+    if (activeView === 'today') renderToday();
+    if (activeView === 'habits') renderHabitsManage();
+    if (activeView === 'settings') renderSettings();
+  }
+
+  function switchView(viewName) {
+    activeView = viewName;
+    document.querySelectorAll('.view').forEach(v => {
+      const match = v.id === `view-${viewName}`;
+      v.hidden = !match;
+      v.classList.toggle('active', match);
+    });
+    document.querySelectorAll('.nav-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.view === viewName);
+    });
+    renderAll();
+  }
+
+  // ---------- Habit Modal ----------
+  let formFreq = 'daily';
+  let formDays = new Set([1, 2, 3, 4, 5]);
+  let formTimes = ['09:00'];
+
+  function renderTimeInputs() {
+    const wrap = document.getElementById('times-list');
+    wrap.innerHTML = formTimes.map((t, i) => `
+      <div class="time-row">
+        <input type="time" value="${escapeHtml(t)}" data-time-index="${i}" required />
+        ${formTimes.length > 1 ? `<button type="button" class="icon-btn" data-remove-time="${i}" aria-label="Remove time">&times;</button>` : ''}
+      </div>
+    `).join('');
+  }
+
+  function syncFreqUI() {
+    document.querySelectorAll('#freq-segmented .seg-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.freq === formFreq);
+    });
+    document.getElementById('days-picker').hidden = formFreq !== 'days';
+    document.getElementById('weekly-target-wrap').hidden = formFreq !== 'weekly';
+    document.querySelectorAll('#weekday-pills .day-pill').forEach(pill => {
+      pill.classList.toggle('active', formDays.has(Number(pill.dataset.day)));
+    });
+  }
+
+  function openHabitModal(habitId = null) {
+    const modal = document.getElementById('habit-modal');
+    const isEdit = Boolean(habitId);
+    const habit = isEdit ? state.habits.find(h => h.id === habitId) : null;
+
+    document.getElementById('habit-modal-title').textContent = isEdit ? 'Edit habit' : 'New habit';
+    document.getElementById('habit-id').value = habit?.id || '';
+    document.getElementById('habit-title').value = habit?.title || '';
+    document.getElementById('habit-mini').value = habit?.mini || '';
+    document.getElementById('habit-anchor').value = habit?.anchor || '';
+    document.getElementById('habit-duration').value = habit?.duration ?? 15;
+    document.getElementById('habit-end-date').value = habit?.endDate || '';
+    document.getElementById('habit-weekly-target').value = habit?.weeklyTarget ?? 3;
+    document.getElementById('btn-delete-habit').hidden = !isEdit;
+
+    formFreq = habit?.freq || 'daily';
+    formDays = new Set(habit?.days || [1, 2, 3, 4, 5]);
+    formTimes = habit?.times?.length ? [...habit.times] : ['09:00'];
+    syncFreqUI();
+    renderTimeInputs();
+    modal.hidden = false;
+    setTimeout(() => document.getElementById('habit-title').focus(), 40);
+  }
+
+  function closeHabitModal() {
+    document.getElementById('habit-modal').hidden = true;
+  }
+
+  // ---------- Event Bindings ----------
+  function bindEvents() {
+    // Bottom nav
+    document.querySelectorAll('.nav-btn').forEach(btn => {
+      btn.addEventListener('click', () => switchView(btn.dataset.view));
+    });
+
+    // Quick add buttons
+    document.getElementById('btn-quick-add').addEventListener('click', () => openHabitModal());
+    document.getElementById('btn-empty-add').addEventListener('click', () => openHabitModal());
+    document.getElementById('btn-habits-add').addEventListener('click', () => openHabitModal());
+
+    // Low energy mode
+    document.getElementById('btn-low-energy').addEventListener('click', () => {
+      state.settings.lowEnergyMode = !state.settings.lowEnergyMode;
+      saveState();
+      renderToday();
+      showToast(state.settings.lowEnergyMode ? 'Low-energy mode on: mini versions first.' : 'Back to full habit view.');
+    });
+
+    // Today list actions
+    document.getElementById('today-list').addEventListener('click', e => {
+      const btn = e.target.closest('[data-action]');
+      if (!btn) return;
+      const { action, id } = btn.dataset;
+      if (action === 'done') completeHabit(id, 'done');
+      else if (action === 'mini') completeHabit(id, 'mini');
+      else if (action === 'undo') completeHabit(id, 'undo');
+      else if (action === 'timer') openTimer(id);
+      else if (action === 'snooze') {
+        scheduleFollowUp(id, 15);
+        showToast('Snoozed for 15 min (keep app open or use .ics).');
+      } else if (action === 'skip') {
+        skipTargetHabitId = id;
+        document.getElementById('skip-modal').hidden = false;
+      }
+    });
+
+    // Manage list actions
+    document.getElementById('habits-manage-list').addEventListener('click', e => {
+      const btn = e.target.closest('[data-manage]');
+      if (!btn) return;
+      const { manage, id } = btn.dataset;
+      const habit = state.habits.find(h => h.id === id);
+      if (!habit) return;
+      if (manage === 'edit') openHabitModal(id);
+      else if (manage === 'ics') exportHabitToICS(habit);
+      else if (manage === 'toggle') {
+        habit.enabled = !habit.enabled;
+        saveState();
+        renderAll();
+        showToast(habit.enabled ? 'Habit resumed.' : 'Habit paused.');
+      }
+    });
+
+    // Habit modal
+    document.getElementById('btn-close-habit-modal').addEventListener('click', closeHabitModal);
+    document.getElementById('btn-cancel-habit').addEventListener('click', closeHabitModal);
+    document.getElementById('habit-modal').addEventListener('click', e => {
+      if (e.target.id === 'habit-modal') closeHabitModal();
+    });
+
+    document.querySelectorAll('#freq-segmented .seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        formFreq = btn.dataset.freq;
+        syncFreqUI();
+      });
+    });
+
+    document.querySelectorAll('#weekday-pills .day-pill').forEach(pill => {
+      pill.addEventListener('click', () => {
+        const d = Number(pill.dataset.day);
+        if (formDays.has(d)) formDays.delete(d);
+        else formDays.add(d);
+        syncFreqUI();
+      });
+    });
+
+    document.getElementById('times-list').addEventListener('input', e => {
+      if (e.target.dataset.timeIndex !== undefined) {
+        formTimes[Number(e.target.dataset.timeIndex)] = e.target.value;
+      }
+    });
+
+    document.getElementById('times-list').addEventListener('click', e => {
+      if (e.target.dataset.removeTime !== undefined) {
+        formTimes.splice(Number(e.target.dataset.removeTime), 1);
+        renderTimeInputs();
+      }
+    });
+
+    document.getElementById('btn-add-time').addEventListener('click', () => {
+      formTimes.push('17:00');
+      renderTimeInputs();
+    });
+
+    document.getElementById('habit-form').addEventListener('submit', e => {
+      e.preventDefault();
+      const id = document.getElementById('habit-id').value;
+      const cleanTimes = formTimes.filter(Boolean).sort();
+      const payload = {
+        title: document.getElementById('habit-title').value.trim(),
+        mini: document.getElementById('habit-mini').value.trim(),
+        anchor: document.getElementById('habit-anchor').value.trim(),
+        duration: Math.max(1, Number(document.getElementById('habit-duration').value) || 15),
+        endDate: document.getElementById('habit-end-date').value,
+        freq: formFreq,
+        days: Array.from(formDays),
+        weeklyTarget: Math.max(1, Math.min(7, Number(document.getElementById('habit-weekly-target').value) || 3)),
+        times: cleanTimes.length ? cleanTimes : ['09:00']
+      };
+      if (!payload.title) return;
+      if (id) {
+        const existing = state.habits.find(h => h.id === id);
+        if (existing) Object.assign(existing, payload);
+        showToast('Habit updated.');
+      } else {
+        state.habits.unshift({ id: uid(), enabled: true, createdAt: todayKey(), ...payload });
+        showToast('Habit added! You can export a .ics alarm in Habits.');
+      }
+      saveState();
+      closeHabitModal();
+      renderAll();
+    });
+
+    document.getElementById('btn-delete-habit').addEventListener('click', () => {
+      const id = document.getElementById('habit-id').value;
+      state.habits = state.habits.filter(h => h.id !== id);
+      saveState();
+      closeHabitModal();
+      renderAll();
+      showToast('Habit removed.');
+    });
+
+    // Skip modal
+    document.getElementById('btn-close-skip-modal').addEventListener('click', () => {
+      document.getElementById('skip-modal').hidden = true;
+    });
+    document.getElementById('skip-modal').addEventListener('click', e => {
+      if (e.target.id === 'skip-modal') document.getElementById('skip-modal').hidden = true;
+    });
+    document.getElementById('reason-grid').addEventListener('click', e => {
+      const btn = e.target.closest('[data-reason]');
+      if (!btn || !skipTargetHabitId) return;
+      completeHabit(skipTargetHabitId, 'skipped', btn.dataset.reason);
+      skipTargetHabitId = null;
+      document.getElementById('skip-modal').hidden = true;
+    });
+
+    // Timer overlay
+    document.getElementById('btn-close-timer').addEventListener('click', () => {
+      stopTimer();
+      document.getElementById('timer-overlay').hidden = true;
+    });
+    document.getElementById('btn-timer-toggle').addEventListener('click', e => {
+      timerState.running = !timerState.running;
+      e.target.textContent = timerState.running ? 'Pause' : 'Resume';
+    });
+    document.getElementById('btn-timer-plus').addEventListener('click', () => {
+      timerState.totalSec += 60;
+      timerState.remainingSec += 60;
+      updateTimerUI();
+    });
+    document.getElementById('btn-timer-mini').addEventListener('click', () => {
+      const id = timerState.habitId;
+      stopTimer();
+      document.getElementById('timer-overlay').hidden = true;
+      if (id) completeHabit(id, 'mini');
+    });
+    document.getElementById('btn-timer-finish').addEventListener('click', () => {
+      const id = timerState.habitId;
+      stopTimer();
+      document.getElementById('timer-overlay').hidden = true;
+      if (id) completeHabit(id, 'done');
+    });
+
+    // Alarm overlay
+    document.getElementById('btn-alarm-start').addEventListener('click', () => {
+      const id = currentAlarmHabitId;
+      closeAlarmOverlay();
+      if (id && id !== '__test__') openTimer(id);
+    });
+    document.getElementById('btn-alarm-done').addEventListener('click', () => {
+      const id = currentAlarmHabitId;
+      closeAlarmOverlay();
+      if (id && id !== '__test__') completeHabit(id, 'done');
+    });
+    document.getElementById('btn-alarm-mini').addEventListener('click', () => {
+      const id = currentAlarmHabitId;
+      closeAlarmOverlay();
+      if (id && id !== '__test__') completeHabit(id, 'mini');
+    });
+    document.getElementById('btn-alarm-snooze').addEventListener('click', () => {
+      const id = currentAlarmHabitId;
+      closeAlarmOverlay();
+      if (id && id !== '__test__') {
+        scheduleFollowUp(id, 15);
+        showToast('Snoozed 15 minutes.');
+      }
+    });
+    document.getElementById('btn-alarm-dismiss').addEventListener('click', () => {
+      const id = currentAlarmHabitId;
+      closeAlarmOverlay();
+      if (id && id !== '__test__' && state.settings.followUpMinutes > 0) {
+        scheduleFollowUp(id, state.settings.followUpMinutes);
+        showToast(`I'll gently check back in ${state.settings.followUpMinutes} min.`);
+      }
+    });
+
+    // Settings
+    document.getElementById('btn-enable-notifs').addEventListener('click', requestNotificationPermission);
+    document.getElementById('btn-test-alarm').addEventListener('click', () => {
+      ensureAudioContext();
+      triggerAlarm({
+        id: '__test__',
+        title: 'Test alarm ring',
+        mini: 'Tap any button below to stop',
+        anchor: 'Sound & vibration check'
+      }, false);
+    });
+    document.getElementById('select-tone').addEventListener('change', e => {
+      state.settings.tone = e.target.value;
+      saveState();
+      playToneOnce(e.target.value);
+    });
+    document.getElementById('toggle-vibrate').addEventListener('change', e => {
+      state.settings.vibrate = e.target.checked;
+      saveState();
+      if (e.target.checked && navigator.vibrate) navigator.vibrate([80, 60, 80]);
+    });
+    document.getElementById('toggle-rotating').addEventListener('change', e => {
+      state.settings.rotatingPrompts = e.target.checked;
+      saveState();
+    });
+    document.getElementById('select-followup').addEventListener('change', e => {
+      state.settings.followUpMinutes = Number(e.target.value);
+      saveState();
+    });
+    document.getElementById('toggle-theme').addEventListener('change', e => {
+      state.settings.theme = e.target.checked ? 'dark' : 'light';
+      saveState();
+      applyTheme();
+    });
+
+    // Backup export / import
+    document.getElementById('btn-export-json').addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `steady-backup-${todayKey()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Backup exported.');
+    });
+
+    document.getElementById('input-import-json').addEventListener('change', async e => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (!Array.isArray(parsed.habits)) throw new Error('Invalid');
+        state = {
+          ...defaultState(),
+          ...parsed,
+          settings: { ...defaultState().settings, ...(parsed.settings || {}) }
+        };
+        saveState();
+        applyTheme();
+        renderAll();
+        showToast('Backup restored!');
+      } catch {
+        showToast('Could not read that backup file.');
+      }
+      e.target.value = '';
+    });
+
+    // PWA install prompt
+    window.addEventListener('beforeinstallprompt', e => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      document.getElementById('btn-install-pwa').hidden = false;
+    });
+
+    document.getElementById('btn-install-pwa').addEventListener('click', async () => {
+      if (!deferredInstallPrompt) return;
+      deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice;
+      deferredInstallPrompt = null;
+      document.getElementById('btn-install-pwa').hidden = true;
+    });
+
+    // Foreground resume check
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        checkDueAlarms();
+        renderAll();
+      }
+    });
+  }
+
+  // ---------- Deep Link (#focus=habitId) ----------
+  function handleDeepLink() {
+    const hash = window.location.hash;
+    if (hash.startsWith('#focus=')) {
+      const habitId = decodeURIComponent(hash.slice(7));
+      if (state.habits.some(h => h.id === habitId)) {
+        setTimeout(() => openTimer(habitId), 150);
+      }
+    }
+  }
+
+  // ---------- Service Worker ----------
+  function registerServiceWorker() {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+  }
+
+  // ---------- Boot ----------
+  applyTheme();
+  bindEvents();
+  renderAll();
+  registerServiceWorker();
+  handleDeepLink();
+  setInterval(checkDueAlarms, 10000);
+})();
